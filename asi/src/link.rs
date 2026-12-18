@@ -67,11 +67,12 @@ pub unsafe extern "system" fn vi_link_stop(_: *const u64) -> u32 {
     if !crate::update::stop() { return 1; }
     if !crate::files::stop() { return 1; }
     if !crate::pad::stop() { return 1; }
+    if !crate::keys::stop() { return 1; }
     if !crate::beat::stop() { return 1; }
     STOP.store(true, Ordering::SeqCst);
     // the link thread stops pad + files again on its way out (it may have started them); one that timed out there is
     // handed back and still runs: then no unload. Checked after the link thread is gone, here and on a retry
-    let children = || if crate::pad::stop() && crate::files::stop() { 0 } else { 1 };
+    let children = || if crate::pad::stop() && crate::keys::stop() && crate::files::stop() { 0 } else { 1 };
     let h = match THREAD.lock() { Ok(mut t) => t.take(), Err(_) => return 1 };
     let Some(h) = h else { return children() };
     use std::os::windows::io::AsRawHandle;
@@ -127,6 +128,7 @@ struct Link {
     local_until: Option<Instant>,   // look for a local file's bar until then
     art: crate::art::Art,           // the album cover as the wheel icon (vi_radio.toml album_art, default off)
     diag: crate::diag::Diag,        // issue #11's diagnostics (logging only)
+    bg_prev: bool,                  // background playback (keys.rs) was on at the last tick
 }
 
 /// How long a song with no track number is looked for in Spotify's bar as a local file.
@@ -168,13 +170,14 @@ fn run() {
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
                        was_playing: false, loud, local: None, local_until: None,
-                       art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
+                       art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new(), bg_prev: false };
     if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
     l.continuous = toml_bool(&toml, "continuous_playback").unwrap_or(false);
     if l.continuous { log("link: continuous_playback = true: once the station has played, Spotify plays on (unheard) while you are away from it"); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    crate::keys::start(&toml, volume_db(&toml).unwrap_or(0.0)); // hotkeys: background playback and volume (keys.rs)
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
     log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
@@ -193,18 +196,18 @@ fn run() {
             if STOP.load(Ordering::SeqCst) { break; }
             std::thread::sleep(Duration::from_millis(50));
             #[cfg(feature = "dev")] crate::rec::drain();
-            crate::songs::report();
-            if want_now() != l.last_want || l.read_due() || l.art.due() || crate::pad::pending() { break; }
+            if want_now() != l.last_want || l.read_due() || l.art.due() || crate::pad::pending() || crate::keys::wake() { break; }
         }
     }
     // unload: Spotify playing for us (lowered) would come back at full volume; pause it first (not one to hand back)
-    if l.ours_playing && crate::inject::installed() && !(l.was_playing && !l.pause_on_start) {
+    if (l.ours_playing || crate::keys::background()) && crate::inject::installed() && !(l.was_playing && !l.pause_on_start) {
         if let Err(e) = l.pause_spotify() { log(&format!("link: pause on exit failed: {e}")); }
     }
     #[cfg(feature = "dev")] crate::rec::shutdown();
     // vi_link_stop stopped these before this thread, but this thread may have started them after that (its own
     // start-up above, still running when the unload came); vi_link_stop waits for this thread, so for them too
     crate::pad::stop();
+    crate::keys::stop();
     crate::files::stop();
     l.loud.file_measured(crate::files::take_done()); // the scan stopped before this thread (vi_link_stop)
     l.loud.finish();
@@ -236,33 +239,6 @@ const OWN_GAP_MS: u64 = GRACE.as_millis() as u64;
 
 /// uptime_ms of the last tick(): the time since then was not looked at.
 static TICK_AT_MS: AtomicU64 = AtomicU64::new(0);
-/// songs::WHEEL as tick() last took it.
-static WHEEL_TAKEN: AtomicU64 = AtomicU64::new(0);
-
-/// What a radio's wheel showed since `taken` (songs::WHEEL): (our station, another station), the latest only. A radio
-/// in the world (the house radio) has no station of the player's to read: tuning it with its wheel to our station makes
-/// it the player's own radio (the credit below), which then lasts while the game goes on playing the station, as for a
-/// car the player got out of: until it is switched off or to another station, or the game stops playing it (2026-12-18
-/// log: the game kept playing the house radio a block away; the song helpers ran only while its wheel was open). Only
-/// on foot: a lookup made with the player's radio on (in a car: the lookups run for every station the wheel passes,
-/// 2026-12-18 log: ours, VCRR's and others within a second) counts as nothing.
-fn wheel_since(w: u64, taken: u64) -> (bool, bool) {
-    if w >> 2 == taken >> 2 || w & 2 != 0 { (false, false) } else if w & 1 == 1 { (true, false) } else { (false, true) }
-}
-
-/// The radio last tuned with a wheel is on another station: from a wheel showing another station until one shows ours
-/// or the player's radio is on ours. The car's radio on another station (`other`) says so for as long as it is on it; a
-/// wheel shows it once, and a tick later a receiver still playing ours would have renewed the own radio (review
-/// 2026-12-18). Written by tick() only.
-static WHEEL_AWAY: AtomicBool = AtomicBool::new(false);
-fn tuned_away(by_radio: bool, wheel_ours: bool, wheel_other: bool, was: bool) -> bool {
-    !(by_radio || wheel_ours) && (wheel_other || was)
-}
-/// The own radio is one a wheel made it (a radio in the world), not the player's car radio: a wheel showing another
-/// station (WHEEL_AWAY) ends only that. The car the player got out of still playing our station stays the player's,
-/// as before, when another radio's wheel shows another station (review 2026-12-18). Written by tick() only.
-static OWN_BY_WHEEL: AtomicBool = AtomicBool::new(false);
-fn own_by_wheel(by_radio: bool, wheel_ours: bool, was: bool) -> bool { !by_radio && (wheel_ours || was) }
 
 /// The own-radio time (OWN_AT_MS) after this check: now while the player's radio plays our station, or while the game
 /// plays it and the own radio has not run out. Not while the player's radio is on another station (`other`): the wheel
@@ -305,7 +281,7 @@ fn game_plays_us() -> bool {
 /// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
 /// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
 /// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
-fn want_now() -> bool {
+pub(crate) fn want_now() -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
     let r = radio_object(image);
@@ -315,12 +291,8 @@ fn want_now() -> bool {
     let (cur, on) = (unsafe { player_station(image, r) }, radio_on(r));
     let by_radio = on && cur == clone;
     let other = on && cur != 0 && cur != clone;
-    let (wheel_ours, wheel_other) = wheel_since(crate::songs::WHEEL.load(Ordering::Relaxed), WHEEL_TAKEN.load(Ordering::Relaxed));
-    let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed))
-        && own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
     let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-    let own_at = own_credit(by_radio || wheel_ours, other || away, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
-    let own = own_alive(own_at, prev, now);
+    let own = own_alive(own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now), prev, now);
     by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
 }
 
@@ -364,25 +336,15 @@ impl Link {
         let plays = clone != 0 && game_plays_us(); // game_plays_us always runs once set up: it follows the hit count
         let other = on && cur != 0 && cur != clone; // the player's radio on another station
         let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-        let w = crate::songs::WHEEL.load(Ordering::Relaxed);
-        let (wheel_ours, wheel_other) = wheel_since(w, WHEEL_TAKEN.swap(w, Ordering::Relaxed));
-        let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed));
-        let by_wheel = own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
-        OWN_BY_WHEEL.store(by_wheel, Ordering::Relaxed);
-        let ends = away && by_wheel; // a wheel ends only an own radio a wheel made
-        let was_own = own_alive(OWN_AT_MS.load(Ordering::Relaxed), prev, now);
-        let own_at = own_credit(by_radio || wheel_ours, other || ends, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
-        if wheel_ours && !by_radio && !was_own {
-            log("link: a radio's wheel shows the station: it counts as the player's own radio while the game plays the station");
-        }
-        if WHEEL_AWAY.swap(away, Ordering::Relaxed) != away && ends && was_own {
-            log("link: a radio's wheel shows another station: the station no longer counts as the player's own radio");
-        }
+        let own_at = own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
         OWN_AT_MS.store(own_at, Ordering::Relaxed);
         TICK_AT_MS.store(now, Ordering::Relaxed);
         let own = plays && own_alive(own_at, prev, now);
         let by_game = game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed));
         let want = by_radio || by_game;
+        crate::keys::clear_wake();
+        let bg_on = crate::keys::background(); // hotkey: Spotify plays on the PC while the station does not
+        let bg = bg_on && !want;
         let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
         // Lower Spotify only while a started capture can feed the game; errors/restarters restore desktop output.
         let inj = crate::inject::installed() && crate::beat::available();
@@ -390,13 +352,13 @@ impl Link {
         // just left our station: Spotify plays on, lowered (only through the game; without the hook it would be heard)
         let grace_len = if self.was_playing && !self.pause_on_start { HANDBACK_GRACE } else { GRACE };
         // continuous_playback: the grace never ends (only a capture that can no longer feed the game, !inj, ends it)
-        let grace = inj && !want && self.ours_playing
+        let grace = inj && !want && !bg_on && self.ours_playing
             && (self.continuous || self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false));
         self.last_want = want;
         // item 3: Spotify through the game while our station plays (lowers / restores Spotify's own output)
         // hand_back as it will be once this tick has looked at Spotify (below): a new take decides it from the last look
         let hand_back = !self.pause_on_start && if want && !self.ours_playing { self.last_playing } else { self.was_playing };
-        self.vol.tick(want && inj, grace, self.last_playing, hand_back);
+        self.vol.tick(want && inj, grace, self.last_playing, hand_back, if bg { Some(crate::keys::bg_level()) } else { None });
         self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
         let early = songs::EARLY.load(Ordering::Relaxed);
         if early != self.last_early {
@@ -497,6 +459,18 @@ impl Link {
         crate::dance::MUSIC.store(playing, Ordering::Relaxed); // Lucia and Jason only dance while there is music
         // the station takes Spotify: was it already playing? (pause_on_start = false hands it back so)
         if want && !self.ours_playing { self.was_playing = playing; }
+        // background playback (keys.rs). On: Spotify plays on the PC, so it is not ours to pause when the station is left
+        // (SpotifyVolume brings it to the background level); switched on with Spotify paused, it is started once.
+        // Off again, away from the station: it goes on unheard (continuous_playback) or is paused, as without the keys.
+        let (bg_on_now, bg_off_now) = (bg_on && !self.bg_prev, !bg_on && self.bg_prev);
+        self.bg_prev = bg_on;
+        if bg {
+            if bg_on_now && !playing { s.TryPlayAsync()?.join()?; playing = true; log("link: background playback on: Spotify started"); }
+            self.ours_playing = false;
+        } else if bg_off_now && !want && playing {
+            if self.continuous { self.ours_playing = true; }
+            else if !(self.was_playing && !self.pause_on_start) { s.TryPauseAsync()?.join()?; playing = false; }
+        }
         if want && playing { self.ours_playing = true; }
         if want && !playing {
             s.TryPlayAsync()?.join()?; self.ours_playing = true;
@@ -706,12 +680,12 @@ fn volume_db(toml: &str) -> Option<f32> {
 const VOLUME_DB: (f64, f64) = (-20.0, 10.0);
 
 /// A number setting (`local_files_lufs = -14`); last line wins.
-fn toml_num(toml: &str, key: &str) -> Option<f64> {
+pub(crate) fn toml_num(toml: &str, key: &str) -> Option<f64> {
     toml_value(toml, key)?.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// The value of `key = value` (comments and whitespace dropped, lowercase; the last line with the key wins).
-fn toml_value(toml: &str, key: &str) -> Option<String> {
+pub(crate) fn toml_value(toml: &str, key: &str) -> Option<String> {
     toml.lines().rev().find_map(|l| {
         let l: String = l.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
         l.strip_prefix(&format!("{}=", key.to_ascii_lowercase())).map(str::to_string)
@@ -783,76 +757,18 @@ mod tests {
     }
     // one tick: (ms, player's radio on our station, on another station, game plays it) -> Spotify wanted (world_radios
     // off), as tick() does it: the credit stored and the tick time kept
-    #[derive(Default)]
-    struct Ticks { at: u64, prev: u64, away: bool, by_wheel: bool }
+    struct Ticks { at: u64, prev: u64 }
     impl Ticks {
-        fn tick(&mut self, ms: u64, by_radio: bool, other: bool, w_ours: bool, w_other: bool, plays: bool) -> bool {
-            self.away = tuned_away(by_radio, w_ours, w_other, self.away);
-            self.by_wheel = own_by_wheel(by_radio, w_ours, self.by_wheel);
-            self.at = own_credit(by_radio || w_ours, other || (self.away && self.by_wheel), plays, self.at, self.prev, ms);
+        fn step(&mut self, ms: u64, by_radio: bool, other: bool, plays: bool) -> bool {
+            self.at = own_credit(by_radio, other, plays, self.at, self.prev, ms);
             let own = own_alive(self.at, self.prev, ms);
             self.prev = ms;
             by_radio || game_counts(plays, own, false)
         }
-        fn step(&mut self, ms: u64, by_radio: bool, other: bool, plays: bool) -> bool {
-            self.tick(ms, by_radio, other, false, false, plays)
-        }
-        // the same tick on foot: what a radio's wheel showed (wheel_since) instead of the car radio
-        fn wheel(&mut self, ms: u64, ours: bool, other: bool, plays: bool) -> bool {
-            self.tick(ms, false, false, ours, other, plays)
-        }
-    }
-    #[test]
-    fn house_radio_tuned_with_its_wheel_is_own() {
-        assert_eq!(wheel_since(0, 0), (false, false));
-        assert_eq!(wheel_since(1 << 2 | 1, 0), (true, false));
-        assert_eq!(wheel_since(2 << 2, 1 << 2 | 1), (false, true));
-        assert_eq!(wheel_since(2 << 2, 2 << 2), (false, false)); // nothing new since the last tick
-        // looked up in a car (the player's radio on): nothing, even when a delayed tick takes it after getting out
-        assert_eq!(wheel_since(3 << 2 | 2 | 1, 2 << 2), (false, false));
-        assert_eq!(wheel_since(3 << 2 | 2, 2 << 2), (false, false));
-        let mut t = Ticks::default();
-        assert!(!t.wheel(1_000, false, false, true)); // a radio in the world plays it, never tuned by the player
-        assert!(!t.wheel(2_000, true, false, false)); // its wheel shows our station: nothing plays yet
-        assert!(t.wheel(2_250, false, false, true)); // the game plays it: the player's own
-        for ms in (2_500..=600_000).step_by(250) { assert!(t.wheel(ms, false, false, true)); } // walked away, plays on
-        assert!(!t.wheel(600_250, false, false, false)); // the game stops it (far away): Spotify only in GRACE
-        assert!(!t.wheel(600_000 + OWN_GAP_MS + 250, false, false, true)); // later plays are not continued
-        assert!(t.wheel(700_000, true, false, true)); // its wheel opened again on our station
-        assert!(t.wheel(700_250, false, true, true)); // switched to another station: the game's last plays
-        assert!(!t.wheel(700_500, false, false, false));
-        assert!(!t.wheel(700_000 + OWN_GAP_MS + 250, false, false, true)); // and it is gone
-        // switched away once (the wheel shows it once) while another receiver goes on playing ours: no renewal after it
-        let mut t = Ticks::default();
-        assert!(t.wheel(1_000, true, false, true));
-        assert!(t.wheel(1_250, false, true, true));
-        for ms in (1_500..=1_000 + OWN_GAP_MS).step_by(250) { assert!(t.wheel(ms, false, false, true)); }
-        assert!(!t.wheel(1_000 + OWN_GAP_MS + 250, false, false, true));
-        assert!(!t.wheel(60_000, false, false, true)); // and later plays don't bring it back
-        assert!(t.wheel(60_250, true, false, true)); // until a wheel shows ours again
-        assert!(!tuned_away(true, false, false, true)); // or the player's radio is on ours
-        // the car got out of, still playing ours: another radio's wheel on another station doesn't end it
-        let mut t = Ticks::default();
-        assert!(t.step(1_000, true, false, true));
-        for ms in (1_250..=60_000).step_by(250) { assert!(t.step(ms, false, false, true)); }
-        assert!(t.wheel(60_250, false, true, true));
-        for ms in (60_500..=120_000).step_by(250) { assert!(t.step(ms, false, false, true)); }
-        assert!(!t.step(120_250, false, false, false)); // the game stops it: as before
-        // a wheel's own radio, then the car on ours: the car's again, a wheel no longer ends it
-        let mut t = Ticks::default();
-        assert!(t.wheel(1_000, true, false, true));
-        assert!(t.step(2_000, true, false, true));
-        assert!(t.wheel(2_250, false, true, true));
-        for ms in (2_500..=30_000).step_by(250) { assert!(t.step(ms, false, false, true)); }
-        // the wheel landing on another station after passing ours: at most OWN_GAP_MS of the station
-        let mut t = Ticks::default();
-        assert!(t.wheel(1_000, true, false, true));
-        for ms in (1_250..=1_000 + OWN_GAP_MS).step_by(250) { assert!(t.wheel(ms, false, true, true)); }
-        assert!(!t.wheel(1_000 + OWN_GAP_MS + 250, false, false, true));
     }
     #[test]
     fn own_radio_plays_until_the_game_stops_it() {
-        let mut t = Ticks::default();
+        let mut t = Ticks { at: 0, prev: 0 };
         assert!(!t.step(1_000, false, false, true)); // never on our station: a shop, another car
         assert!(t.step(10_000, true, false, true)); // in the car on our station
         // out of the car: radio flag still 1 but another station current (log 95789), then 0; the car plays on
@@ -870,19 +786,19 @@ mod tests {
     }
     #[test]
     fn wheel_passing_ours_does_not_keep_it() {
-        let mut t = Ticks::default();
+        let mut t = Ticks { at: 0, prev: 0 };
         assert!(t.step(1_000, true, false, true)); // on our station
         // tuned to another station; the wheel passes ours, the game keeps playing it: at most OWN_GAP_MS more
         for ms in (1_250..=1_000 + OWN_GAP_MS).step_by(250) { assert!(t.step(ms, false, true, true)); }
         assert!(!t.step(1_000 + OWN_GAP_MS + 250, false, true, true));
         assert!(!t.step(1_000 + OWN_GAP_MS + 500, false, false, true)); // and it is gone for good
         // never on ours, on another station: the wheel passing ours (log 78596) plays nothing
-        let mut t = Ticks::default();
+        let mut t = Ticks { at: 0, prev: 0 };
         assert!(!t.step(1_000, false, true, true));
     }
     #[test]
     fn a_held_up_tick_is_no_break() {
-        let mut t = Ticks::default();
+        let mut t = Ticks { at: 0, prev: 0 };
         assert!(t.step(1_000, true, false, true));
         assert!(t.step(1_250, false, false, true)); // out of the car, the car plays on
         assert!(t.step(9_250, false, false, true)); // the next tick 8 s later (Spotify held it up): still playing

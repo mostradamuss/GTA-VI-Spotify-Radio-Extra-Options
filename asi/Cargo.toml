@@ -1,6 +1,6 @@
 [package]
 name = "vi_radio"
-version = "0.3.3-rc.3"
+version = "0.3.3-rc.2"
 edition = "2021"
 description = "A Spotify station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
 license = "MIT"
@@ -19,7 +19,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_ProcessStatus", "Win32_System_SystemServices", "Win32_System_Diagnostics_Debug", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel",
   "Win32_System_Performance", "Win32_UI_WindowsAndMessaging",
   # the DualSense read over HID (hidpad.rs)
-  "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input", "Win32_Storage_FileSystem", "Win32_System_IO",
+  "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_FileSystem", "Win32_System_IO",
   # Windows' call ducking setting, for issue #11's diagnostics (diag.rs)
   "Win32_System_Registry",
 ] }

@@ -1,6 +1,6 @@
 //! Controller skip: hold d-pad left (the radio wheel) and press B for Spotify's next song, X to go back (Circle and
-//! Square on a DualSense or DualShock 4). Read straight from the controller, only while the game window is in front:
-//! through XInput (as larp reads it), or, for those two, which are not XInput devices and which vodka reads over HID, from their HID
+//! Square on a DualSense). Read straight from the controller, only while the game window is in front: through XInput
+//! (as larp reads it), or, for a DualSense, which is not an XInput device and which vodka reads over HID, from its HID
 //! reports (hidpad.rs). link.rs acts on a press only while the game plays our station. `controller_skip = false` in
 //! vi_radio.toml turns it off. The game sees the buttons too (with the wheel open X and B do nothing there).
 
@@ -15,7 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-// XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense or DualShock 4 in the same layout)
+// XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense in the same layout)
 pub(crate) const DPAD_LEFT: u16 = 0x0004;
 pub(crate) const B: u16 = 0x2000;
 pub(crate) const X: u16 = 0x4000;
@@ -94,7 +94,7 @@ fn xinput() -> Option<(HMODULE, GetState)> {
 }
 
 /// The foreground window belongs to this process (the game), so a press meant for another window is not taken.
-fn game_in_front() -> bool {
+pub(crate) fn game_in_front() -> bool {
     unsafe {
         let w = GetForegroundWindow();
         if w.is_null() { return false; }
@@ -124,12 +124,12 @@ fn note(last: u16, now: u16, front: bool) {
 fn run() {
     let xi = xinput();
     match xi { Some(_) => log("pad: hold d-pad left (radio wheel) and press B = next song, X = previous"),
-               None => log("pad: XInput not found (a DualSense or DualShock 4 is still read over HID)") }
-    log("pad: a DualSense or DualShock 4: hold d-pad left and press Circle = next song, Square = previous");
+               None => log("pad: XInput not found (a DualSense is still read over HID)") }
+    log("pad: a DualSense: hold d-pad left and press Circle = next song, Square = previous");
     let mut last = [0u16; 4];
     let mut connected = [false; 4];
-    // a DualSense or DualShock 4 is not an XInput device and vodka reads it over HID (hidpad.rs); read here only
-    // while no XInput pad is connected, or a pad seen both ways would skip twice for one press
+    // a DualSense is not an XInput device and vodka reads it over HID (hidpad.rs); read here only while no XInput pad
+    // is connected, or a pad seen both ways would skip twice for one press
     let mut hid: Option<crate::hidpad::Hid> = None;
     let mut hid_last: Option<u16> = None; // None: the first reading is the baseline
     let mut hid_err = String::new();
@@ -157,13 +157,13 @@ fn run() {
             }
         }
         if connected.iter().any(|&c| c) {
-            if let Some(h) = hid.take() { log(&format!("pad: an XInput controller is connected; the {} is no longer read over HID", h.name())); }
+            if hid.take().is_some() { log("pad: an XInput controller is connected; the DualSense is no longer read over HID"); }
         } else {
             if hid.is_none() && scan {
                 match crate::hidpad::Hid::open() {
                     Ok(Some(h)) => { hid = Some(h); hid_last = None; hid_err.clear(); }
                     Ok(None) => hid_err.clear(),
-                    Err(e) => if e != hid_err { log(&format!("pad: controller found but not readable: {e}")); hid_err = e; },
+                    Err(e) => if e != hid_err { log(&format!("pad: DualSense found but not readable: {e}")); hid_err = e; },
                 }
             }
             if let Some(h) = hid.as_mut() {
@@ -173,7 +173,7 @@ fn run() {
                         hid_last = Some(now);
                     }
                     Ok(None) => {}
-                    Err(()) => { log(&format!("pad: the {} is gone", h.name())); hid = None; }
+                    Err(()) => { log("pad: the DualSense is gone"); hid = None; }
                 }
             }
         }

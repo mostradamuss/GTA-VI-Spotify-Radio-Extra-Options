@@ -73,8 +73,7 @@ static SLOT: AtomicUsize = AtomicUsize::new(0);
 static CLONE: AtomicUsize = AtomicUsize::new(0);
 /// The capture thread writes into the ring (our station is on, Spotify is lowered).
 static FEED: AtomicBool = AtomicBool::new(false);
-/// Capture gain: 1/V_LOW while Spotify is lowered, else 1 (f32 bits). Every sample is multiplied by it, times
-/// beat::session_gain (capture_gain).
+/// Capture gain: 1/V_LOW while Spotify is lowered, else 1 (f32 bits). beat.rs multiplies every sample by it.
 static COMP: AtomicU32 = AtomicU32::new(0x3f80_0000);
 /// No feeding before this QPC time (f64 bits): the volume ramp after lowering.
 static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -260,9 +259,8 @@ pub fn take_volume_event() -> Option<bool> {
 /// Counts Spotify's volume changes (lowered, put back); for beat.rs.
 pub fn volume_gen() -> u32 { VOL_GEN.load(Ordering::Relaxed) }
 
-/// Multiply captured samples by this: 1/V_LOW while Spotify is lowered, times what the capture's own audio session
-/// volume takes off (the game's volume in Windows' mixer, beat::session_gain).
-pub fn capture_gain() -> f32 { f(&COMP) * crate::beat::session_gain() }
+/// Multiply captured samples by this (1/V_LOW while Spotify is lowered).
+pub fn capture_gain() -> f32 { f(&COMP) }
 
 /// Our station's sound id as the game has it now (0xffff = none yet; 0x10000 = hook not in).
 pub fn sound_id() -> u32 {
@@ -283,7 +281,7 @@ pub fn delay_s() -> f64 {
 pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
     if now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) { return; }
-    let comp = capture_gain();
+    let comp = f(&COMP);
     if let Some(d) = data {
         let peak = d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp;
         if peak > PEAK_MAX {
@@ -566,12 +564,14 @@ pub struct SpotifyVolume {
     /// pause_on_start = false), else the exit guard pauses it first; `written`: what the volume file says now.
     hand_back: bool,
     written: bool,
+    /// background playback (keys.rs): the level (f32 bits) Spotify was last set to; None = not in the background
+    bg_level: Option<u32>,
 }
 
 impl SpotifyVolume {
     /// Start of the link thread: a volume left low by a crash is put back.
     pub fn new() -> Self {
-        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, hand_back: false, written: false };
+        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, hand_back: false, written: false, bg_level: None };
         let lock = FileLock::take();
         // no lock: an older guard is restoring right now; the file stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
@@ -592,8 +592,11 @@ impl SpotifyVolume {
     /// Spotify keeps playing (link.rs GRACE): stay lowered and keep the ring filled, so coming back is instant;
     /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out);
     /// `hand_back` = if the game exits now, Spotify goes on playing on the PC (else the exit guard pauses it first).
-    pub fn tick(&mut self, on: bool, grace: bool, playing: bool, hand_back: bool) {
+    /// `bg` = background playback (keys.rs) while our station does not play: Spotify plays on the PC at that session volume
+    /// (not through the game); it wins over `grace`.
+    pub fn tick(&mut self, on: bool, grace: bool, playing: bool, hand_back: bool, bg: Option<f32>) {
         self.hand_back = hand_back;
+        if on || bg.is_none() { self.bg_level = None; }
         if let Some((v, m)) = self.saved {
             if self.written != hand_back {
                 if let Some(_lock) = FileLock::take() {
@@ -607,6 +610,15 @@ impl SpotifyVolume {
             if self.last_check.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
             self.last_check = Some(Instant::now());
             unsafe { self.lower(playing); }
+        } else if let Some(level) = bg {
+            self.restore_due = None;
+            // set again when the level changed (a key), else every 2 s: a new Spotify session (another device) or a
+            // moved mixer slider is put right
+            let due = self.bg_level != Some(level.to_bits()) || self.last_check.map_or(true, |t| t.elapsed() >= Duration::from_secs(2));
+            if due {
+                self.last_check = Some(Instant::now());
+                if unsafe { self.set_level(level) } { self.bg_level = Some(level.to_bits()); }
+            }
         } else if grace && self.saved.is_some() {
             self.restore_due = None; // no wave player of ours runs, the ring just keeps the latest audio
             // still lowered every 2 s at most, as while ours plays: with continuous_playback this lasts as long as the
@@ -663,6 +675,43 @@ impl SpotifyVolume {
         }
         COMP.store((1.0 / V_LOW).to_bits(), Ordering::SeqCst);
         if !FEED.swap(true, Ordering::SeqCst) { log("inject: feeding on"); }
+    }
+
+    /// Background playback: every Spotify session to `level` (its volume before is saved the same way lower() does, so
+    /// the exit guard and restore_now() put it back). true = done (sessions found, nothing failed).
+    unsafe fn set_level(&mut self, level: f32) -> bool {
+        let sess = spotify_sessions();
+        if sess.is_empty() { return false; }
+        let mut changed = false;
+        let mut ok = true;
+        for v in &sess {
+            let Ok(cur) = v.GetMasterVolume() else { ok = false; continue };
+            let Ok(muted) = v.GetMute().map(|b| b.as_bool()) else { ok = false; continue };
+            if self.saved.is_none() {
+                // never change it without the recovery file: no lock now, try again at the next tick
+                let Some(_lock) = FileLock::take() else { return false };
+                if let Err(e) = std::fs::write(vol_file(), saved_line(cur, muted, self.hand_back)) {
+                    if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); background volume not set")); }
+                    return false;
+                }
+                self.written = self.hand_back;
+                self.saved = Some((cur, muted));
+                spawn_guard();
+            }
+            if (cur - level).abs() > 0.002 {
+                if v.SetMasterVolume(level, std::ptr::null()).is_err() { ok = false; continue; }
+                changed = true;
+            }
+            if muted && v.SetMute(false, std::ptr::null()).is_ok() { changed = true; }
+        }
+        if changed {
+            log(&format!("inject: Spotify set to {level:.3} for background playback ({:+.1} dB; was {:.2})", 20.0 * level.max(1e-6).log10(), self.saved.map_or(1.0, |s| s.0)));
+            VOL_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+        // not through the game now: the capture is at its own level
+        COMP.store(1f32.to_bits(), Ordering::SeqCst);
+        if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off"); }
+        ok
     }
 
     fn restore_now(&mut self) {
