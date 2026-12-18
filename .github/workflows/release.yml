@@ -41,11 +41,11 @@ jobs:
 
       - name: Build
         working-directory: asi
-        run: cargo build --release --locked
+        run: cargo build --release 
 
       - name: Test
         working-directory: asi
-        run: cargo test --release --locked
+        run: cargo test --release 
 
       # an update that does not load cannot roll itself back on players' PCs (asi/src/update.rs): never publish one
       - name: Check the DLL loads
